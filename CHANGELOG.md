@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.3.0
+
+- **TGA and Radiance `.hdr` writers, streaming I/O and faster PNG backends.** Ported
+  `stb_image_write.h`'s TGA (`write_tga`, `try_write_tga`, raw and RLE) and Radiance RGBE
+  `.hdr` (`HdrImage`, `write_hdr`) writers, added `write_*_into(&mut Vec<u8>)` and (under the
+  default `std` feature) `write_*_to(..., impl std::io::Write)` across all five formats, and
+  added `write_png_with_zlib` plus optional `miniz` (`miniz_nrp` 0.3) and `libdeflate`
+  (`libdeflate_nrp` 0.3) PNG compression features.
+
+- **`#![no_std]` and `Image` helpers.** Disabling default features builds with `#![no_std]`
+  and `alloc`. `Image` and `HdrImage` derive `PartialEq` and `Eq` and add `pixels`, `row` and
+  `rows` helpers, and `try_write_jpg` / `try_write_tga` validate 16-bit (`65,535`) format
+  dimension limits.
+
+- **Faster PNG encoding and overflow fixes.** Replaced `zlib_compress`'s 16,384 `Vec` hash
+  buckets with flat arena storage (eliminating ~49,000 heap allocations per PNG), added
+  slice-by-8 CRC-32 tables and cached lazy-match hashes, clamped `zlib_compress` quality
+  levels safely, fixed PNG adaptive filter ties at `i32::MAX`, and added checked 32-bit buffer
+  arithmetic in `Image::new`, `write_bmp` and `write_png`.
+
+- Output for PNG, BMP and JPEG is unchanged, checked against `stb_image_write.h` on 18,000
+  images.
+
 ## 0.2.1
 
 - **Stricter lints, enforced in CI.** `Cargo.toml` turns on clippy's pedantic group for every
