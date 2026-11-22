@@ -33,7 +33,7 @@ settings.
 
 ```toml
 [dependencies]
-stb_image_write_nrp = "0.2"
+stb_image_write_nrp = "0.3"
 ```
 
 For `#![no_std]` environments with `alloc`, disable default features (`default-features = false`).
