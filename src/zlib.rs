@@ -1,10 +1,20 @@
 //! The PNG writer's own zlib compressor (`stbi_zlib_compress`).
 
+use alloc::vec;
+use alloc::vec::Vec;
+use core::mem;
+
 /// The hash table's size: positions are filed under one of this many hashes of their first
 /// three bytes.
 const HASH_SIZE: usize = 16384;
 const WINDOW: i64 = 32768;
 const MAX_MATCH: usize = 258;
+/// Up to this `quality`, hash buckets live in a single flat allocation instead of 16,384 `Vec`s.
+const FLAT_MAX_QUALITY: usize = 64;
+
+/// A valid RFC 1950 / RFC 1951 zlib stream for an empty input: header `78 5E`, a final
+/// fixed-Huffman block containing only end-of-block symbol 256 (`03 00`), and Adler-32 `1`.
+const EMPTY_VALID_ZLIB: [u8; 8] = [0x78, 0x5E, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01];
 
 /// The first length of each length code, and one past the last.
 const LENGTH_BASE: [u16; 30] = [
@@ -29,7 +39,13 @@ const DIST_EXTRA: [u8; 30] = [
 /// when that would be larger.
 ///
 /// `level` is how many earlier positions are kept for each hash of three bytes, between half
-/// as many and twice as many: more finds more repeats, more slowly. Below 5 counts as 5.
+/// as many and twice as many: more finds more repeats, more slowly. Below 5 counts as 5, and
+/// above 32,768 (the sliding window's size) counts as 32,768.
+///
+/// Note: for an empty `data` slice (`&[]`), `stb_image_write.h`'s stored-block fallback writes
+/// the 6-byte header-and-checksum sequence `[0x78, 0x5E, 0, 0, 0, 1]` with no DEFLATE block.
+/// This function preserves that byte-for-byte behavior; use [`zlib_compress_valid`] when empty
+/// inputs must produce a standard RFC 1950 / RFC 1951 stream. (PNG scanlines are never empty.)
 ///
 /// ```
 /// use stb_image_write_nrp::zlib_compress;
@@ -39,22 +55,65 @@ const DIST_EXTRA: [u8; 30] = [
 /// ```
 #[must_use]
 pub fn zlib_compress(data: &[u8], level: u32) -> Vec<u8> {
-    let quality = level.max(5) as usize;
+    let mut out = Vec::new();
+    zlib_compress_into(data, level, &mut out);
+    out
+}
+
+/// Clears `out` and compresses `data` into it as [`zlib_compress`] does, reusing `out`'s
+/// allocation.
+pub fn zlib_compress_into(data: &[u8], level: u32, out: &mut Vec<u8>) {
+    let mut table = HashTable::for_input(data.len(), level.clamp(5, WINDOW as u32) as usize);
+    compress_with_table(data, &mut table, out);
+}
+
+/// Compresses `data` to a valid RFC 1950 / RFC 1951 zlib stream.
+///
+/// For non-empty `data`, this produces the exact same bytes as [`zlib_compress`]. For an empty
+/// slice (`&[]`), where `stb_image_write.h` omits the DEFLATE block, this emits an 8-byte
+/// stream containing an empty final fixed-Huffman block (`[0x78, 0x5E, 0x03, 0x00, 0, 0, 0, 1]`)
+/// that standard zlib decoders accept.
+#[must_use]
+pub fn zlib_compress_valid(data: &[u8], level: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    zlib_compress_valid_into(data, level, &mut out);
+    out
+}
+
+/// Clears `out` and compresses `data` into it as [`zlib_compress_valid`] does, reusing `out`'s
+/// allocation.
+pub fn zlib_compress_valid_into(data: &[u8], level: u32, out: &mut Vec<u8>) {
+    if data.is_empty() {
+        out.clear();
+        out.extend_from_slice(&EMPTY_VALID_ZLIB);
+    } else {
+        zlib_compress_into(data, level, out);
+    }
+}
+
+/// Core compressor parameterized over [`HashTable`] so tests can cross-check flat and dynamic
+/// bucket storage at identical `quality` values.
+fn compress_with_table(data: &[u8], hash_table: &mut HashTable, out: &mut Vec<u8>) {
     let len = data.len();
-    let mut z = BitWriter::default();
-    // For each hash, the latest positions with it, oldest first.
-    let mut hash_table: Vec<Vec<u32>> = vec![Vec::new(); HASH_SIZE];
+    out.clear();
+    out.reserve(8usize.saturating_add(len / 2));
+    let mut z = BitWriter {
+        out: mem::take(out),
+        buffer: 0,
+        count: 0,
+    };
 
     z.out.extend_from_slice(&[0x78, 0x5E]); // a 32 KiB window; FLEVEL 1
     z.write(1, 1); // the final block,
     z.write(1, 2); // in the fixed codes
 
+    let mut cached_hash: Option<usize> = None;
     let mut i = 0;
     while i + 3 < len {
-        let h = hash(&data[i..]);
+        let h = cached_hash.take().unwrap_or_else(|| hash(&data[i..]));
         let mut best = 3;
         let mut best_at = None;
-        for &place in &hash_table[h] {
+        for &place in hash_table.bucket(h) {
             let place = place as usize;
             if place as i64 > i as i64 - WINDOW {
                 let d = match_len(&data[place..], &data[i..]);
@@ -64,21 +123,19 @@ pub fn zlib_compress(data: &[u8], level: u32) -> Vec<u8> {
                 }
             }
         }
-        // A full list loses its older half.
-        let list = &mut hash_table[h];
-        if list.len() == 2 * quality {
-            list.drain(..quality);
-        }
-        list.push(i as u32);
+        hash_table.push(h, i as u32);
 
         if best_at.is_some() {
-            // Lazy matching: if the next position has a longer match, this byte is a literal.
-            for &place in &hash_table[hash(&data[i + 1..])] {
+            // Lazy matching: if the next position has a longer match, this byte is a literal,
+            // and the next iteration reuses `next_h`.
+            let next_h = hash(&data[i + 1..]);
+            for &place in hash_table.bucket(next_h) {
                 let place = place as usize;
                 if place as i64 > i as i64 - (WINDOW - 1)
                     && match_len(&data[place..], &data[i + 1..]) > best
                 {
                     best_at = None;
+                    cached_hash = Some(next_h);
                     break;
                 }
             }
@@ -119,21 +176,130 @@ pub fn zlib_compress(data: &[u8], level: u32) -> Vec<u8> {
         z.write(0, 8 - z.count);
     }
 
-    let mut out = z.out;
+    let mut result = z.out;
     // Stored, if that is smaller: blocks of up to 32,767 bytes, each with five bytes of header.
-    if out.len() > len + 2 + len.div_ceil(32767) * 5 {
-        out.truncate(2);
+    let stored_payload = len
+        .div_ceil(32767)
+        .saturating_mul(5)
+        .saturating_add(len)
+        .saturating_add(2);
+    if result.len() > stored_payload {
+        result.truncate(2);
         let mut blocks = data.chunks(32767).peekable();
         while let Some(block) = blocks.next() {
             let block_len = block.len() as u16;
-            out.push(u8::from(blocks.peek().is_none()));
-            out.extend_from_slice(&block_len.to_le_bytes());
-            out.extend_from_slice(&(!block_len).to_le_bytes());
-            out.extend_from_slice(block);
+            result.push(u8::from(blocks.peek().is_none()));
+            result.extend_from_slice(&block_len.to_le_bytes());
+            result.extend_from_slice(&(!block_len).to_le_bytes());
+            result.extend_from_slice(block);
         }
     }
-    out.extend_from_slice(&adler32(data).to_be_bytes());
-    out
+    result.extend_from_slice(&adler32(data).to_be_bytes());
+    *out = result;
+}
+
+/// For each hash, the latest positions with it, oldest first.
+enum HashTable {
+    Empty,
+    Flat {
+        /// Packed `(slot << 16) | count` for each hash (`0` means empty).
+        entries: Vec<u32>,
+        /// Demand-allocated fixed-capacity slots of `2 * quality` positions each.
+        arena: Vec<u32>,
+        next_slot: u32,
+        quality: usize,
+    },
+    Dynamic {
+        buckets: Vec<Vec<u32>>,
+        quality: usize,
+    },
+}
+
+impl HashTable {
+    fn for_input(len: usize, quality: usize) -> Self {
+        if len <= 3 {
+            HashTable::Empty
+        } else if quality <= FLAT_MAX_QUALITY {
+            let max_slots = (len - 3).min(HASH_SIZE);
+            HashTable::Flat {
+                entries: vec![0u32; HASH_SIZE],
+                arena: vec![0u32; max_slots * (2 * quality)],
+                next_slot: 0,
+                quality,
+            }
+        } else {
+            HashTable::Dynamic {
+                buckets: vec![Vec::new(); HASH_SIZE],
+                quality,
+            }
+        }
+    }
+
+    #[inline]
+    fn bucket(&self, h: usize) -> &[u32] {
+        match self {
+            HashTable::Empty => &[],
+            HashTable::Flat {
+                entries,
+                arena,
+                quality,
+                ..
+            } => {
+                let entry = entries[h];
+                let count = (entry & 0xFFFF) as usize;
+                if count == 0 {
+                    &[]
+                } else {
+                    let start = (entry >> 16) as usize * (2 * quality);
+                    &arena[start..start + count]
+                }
+            }
+            HashTable::Dynamic { buckets, .. } => &buckets[h],
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, h: usize, pos: u32) {
+        match self {
+            HashTable::Empty => {}
+            HashTable::Flat {
+                entries,
+                arena,
+                next_slot,
+                quality,
+            } => {
+                let q = *quality;
+                let cap = 2 * q;
+                let entry = entries[h];
+                let count = (entry & 0xFFFF) as usize;
+                if count == 0 {
+                    let slot = *next_slot;
+                    *next_slot = slot + 1;
+                    arena[slot as usize * cap] = pos;
+                    entries[h] = (slot << 16) | 1;
+                } else if count == cap {
+                    // A full list loses its older half.
+                    let slot = entry >> 16;
+                    let start = slot as usize * cap;
+                    arena.copy_within(start + q..start + cap, start);
+                    arena[start + q] = pos;
+                    entries[h] = (slot << 16) | ((q + 1) as u32);
+                } else {
+                    let start = (entry >> 16) as usize * cap;
+                    arena[start + count] = pos;
+                    entries[h] = entry + 1;
+                }
+            }
+            HashTable::Dynamic { buckets, quality } => {
+                let q = *quality;
+                let list = &mut buckets[h];
+                if list.len() == 2 * q {
+                    list.drain(..q);
+                }
+                list.push(pos);
+            }
+        }
+    }
 }
 
 /// The hash of the three bytes at the start of `data` (`stbiw__zhash`).
@@ -181,7 +347,7 @@ fn adler32(data: &[u8]) -> u32 {
     let (mut s1, mut s2) = (1u32, 0u32);
     let first = data.len() % 5552;
     let (head, rest) = data.split_at(first);
-    for chunk in std::iter::once(head).chain(rest.chunks(5552)) {
+    for chunk in core::iter::once(head).chain(rest.chunks(5552)) {
         for &byte in chunk {
             s1 += u32::from(byte);
             s2 += s1;
@@ -193,7 +359,6 @@ fn adler32(data: &[u8]) -> u32 {
 }
 
 /// The stream, written a bit at a time, least significant first.
-#[derive(Default)]
 struct BitWriter {
     out: Vec<u8>,
     buffer: u32,
@@ -233,6 +398,7 @@ impl BitWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use libdeflate_nrp as libdeflate;
     use miniz_nrp as miniz;
 
     #[test]
@@ -242,7 +408,7 @@ mod tests {
             .collect();
         let runs: Vec<u8> = (0..70000u32).map(|i| (i / 300) as u8).collect();
         for data in [&[][..], b"a", b"abc", b"abcabcabcabcabcabc", &noise, &runs] {
-            for level in [0, 5, 8, 30] {
+            for level in [0, 5, 8, 30, 100] {
                 let packed = zlib_compress(data, level);
                 if data.is_empty() {
                     // (The original writes no block at all for no bytes.)
@@ -250,6 +416,12 @@ mod tests {
                 } else {
                     assert_eq!(miniz::decompress(&packed, data.len()).as_deref(), Ok(data));
                 }
+                let valid = zlib_compress_valid(data, level);
+                assert_eq!(miniz::decompress(&valid, data.len()).as_deref(), Ok(data));
+                let mut ld_out = vec![0u8; data.len()];
+                let ld_res = libdeflate::zlib_decompress(&valid, &mut ld_out).unwrap();
+                assert_eq!(ld_res.bytes_written, data.len());
+                assert_eq!(&ld_out, data);
             }
         }
         // What does not compress is stored, in blocks of no more than 32,767 bytes.
@@ -264,5 +436,50 @@ mod tests {
             .collect();
         assert_eq!(zlib_compress(&big_noise, 8).len(), 2 + 2 * 5 + 40000 + 4);
         assert!(zlib_compress(&runs, 8).len() < 2000);
+    }
+
+    #[test]
+    fn extreme_levels_are_clamped_without_overflow_or_dos() {
+        let repeated = vec![0xAAu8; 4096];
+        let at_window = zlib_compress(&repeated, WINDOW as u32);
+        let at_max = zlib_compress(&repeated, u32::MAX);
+        assert_eq!(at_max, at_window);
+        assert_eq!(
+            miniz::decompress(&at_max, repeated.len()).as_deref(),
+            Ok(repeated.as_slice())
+        );
+    }
+
+    #[test]
+    fn flat_buckets_match_dynamic_buckets_and_reuse_buffers() {
+        let mut data = Vec::with_capacity(12000);
+        for i in 0..12000u32 {
+            data.push(if i % 5 < 3 {
+                (i / 17) as u8
+            } else {
+                (i.wrapping_mul(2_654_435_761) >> 24) as u8
+            });
+        }
+        for quality in [5, 8, 32, FLAT_MAX_QUALITY] {
+            let mut flat = HashTable::for_input(data.len(), quality);
+            let mut dynamic = HashTable::Dynamic {
+                buckets: vec![Vec::new(); HASH_SIZE],
+                quality,
+            };
+            let (mut out_flat, mut out_dyn) = (Vec::new(), Vec::new());
+            compress_with_table(&data, &mut flat, &mut out_flat);
+            compress_with_table(&data, &mut dynamic, &mut out_dyn);
+            assert_eq!(out_flat, out_dyn, "quality {quality}");
+        }
+
+        let mut reuse = Vec::with_capacity(16384);
+        let ptr = reuse.as_ptr();
+        zlib_compress_into(&data, 8, &mut reuse);
+        assert_eq!(reuse.as_ptr(), ptr);
+        assert_eq!(reuse, zlib_compress(&data, 8));
+
+        zlib_compress_valid_into(&[], 8, &mut reuse);
+        assert_eq!(reuse.as_ptr(), ptr);
+        assert_eq!(reuse, EMPTY_VALID_ZLIB);
     }
 }

@@ -1,58 +1,23 @@
 //! The PNG writer (`stbi_write_png_to_mem`).
 
-use crate::tables::CRC_TABLE;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::tables::CRC_TABLES;
 use crate::{Channels, Image, PngFilter, WriteOptions, zlib_compress};
 
-/// The bytes of a `.png` file of `image`, 8 bits a channel (`stbi_write_png_to_mem`).
-///
-/// Each row is filtered with [`WriteOptions::png_filter`], or, by default, with whichever of
-/// the five filters leaves the smallest bytes, and the rows are compressed with
-/// [`zlib_compress`] at [`WriteOptions::png_compression_level`].
-#[must_use]
-pub fn write_png(image: &Image, options: &WriteOptions) -> Vec<u8> {
-    let n = image.channels.count();
-    let row_len = image.width as usize * n;
-    let height = image.height as usize;
+const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 
-    // Each row behind the byte that names its filter.
-    let mut filtered = vec![0u8; (row_len + 1) * height];
-    let mut candidate = vec![0u8; row_len];
-    for (y, out) in filtered.chunks_exact_mut(row_len + 1).enumerate() {
-        let row = image.file_row(y, options.flip_vertically);
-        let up = (y > 0).then(|| image.file_row(y - 1, options.flip_vertically));
-        // (A row is its filter's byte, then the filtered bytes.)
-        let (filter_byte, line) = out.split_at_mut(1);
-        let filter = if let Some(filter) = options.png_filter {
-            filter_row(line, row, up, n, filter);
-            filter
-        } else {
-            // The filter whose bytes, as signed values, sum smallest; the first on a tie.
-            let mut best = (PngFilter::None, i32::MAX);
-            for filter in [
-                PngFilter::None,
-                PngFilter::Sub,
-                PngFilter::Up,
-                PngFilter::Average,
-                PngFilter::Paeth,
-            ] {
-                filter_row(&mut candidate, row, up, n, filter);
-                let estimate = candidate.iter().fold(0i32, |sum, &byte| {
-                    sum.wrapping_add(i32::from(byte as i8).abs())
-                });
-                if estimate < best.1 {
-                    best = (filter, estimate);
-                    line.copy_from_slice(&candidate);
-                }
-            }
-            best.0
-        };
-        filter_byte[0] = filter as u8;
-    }
-    let zlib = zlib_compress(&filtered, options.png_compression_level);
-    drop(filtered);
+/// Total byte size of the filtered scanline buffer: `(width * channels + 1) * height`.
+fn png_filtered_len(width: u32, height: u32, channels: Channels) -> Option<usize> {
+    (width as usize)
+        .checked_mul(channels.count())
+        .and_then(|row_len| row_len.checked_add(1))
+        .and_then(|pitch| pitch.checked_mul(height as usize))
+}
 
-    let mut out = Vec::with_capacity(8 + 12 + 13 + 12 + zlib.len() + 12);
-    out.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+/// Builds the 13-byte `IHDR` payload of `image`.
+fn ihdr_bytes(image: &Image) -> [u8; 13] {
     let mut header = [0u8; 13];
     header[..4].copy_from_slice(&image.width.to_be_bytes());
     header[4..8].copy_from_slice(&image.height.to_be_bytes());
@@ -63,10 +28,331 @@ pub fn write_png(image: &Image, options: &WriteOptions) -> Vec<u8> {
         Channels::Rgb => 2,
         Channels::Rgba => 6,
     };
-    write_chunk(&mut out, *b"IHDR", &header);
-    write_chunk(&mut out, *b"IDAT", &zlib);
-    write_chunk(&mut out, *b"IEND", &[]);
+    header
+}
+
+/// Sum of absolute signed byte values, wrapping as 32-bit `int` does in `stb_image_write.h`.
+#[inline]
+fn filter_estimate(bytes: &[u8]) -> i32 {
+    bytes.iter().fold(0i32, |sum, &byte| {
+        sum.wrapping_add(i32::from(byte as i8).abs())
+    })
+}
+
+/// Where the best-so-far filtered row currently resides during adaptive filter selection.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BestBuf {
+    Row,
+    Line,
+    Candidate,
+}
+
+/// Chooses the filter whose `estimate_of` score is smallest (keeping the first on a tie, even
+/// when every filter scores `i32::MAX`) and leaves the winning filtered bytes in `line`.
+fn select_best_filter(
+    line: &mut [u8],
+    candidate: &mut [u8],
+    row: &[u8],
+    up: Option<&[u8]>,
+    n: usize,
+    mut estimate_of: impl FnMut(&[u8]) -> i32,
+) -> PngFilter {
+    // `PngFilter::None` leaves `row` unchanged, so score `row` in place without copying first.
+    let mut best: Option<(PngFilter, i32)> = Some((PngFilter::None, estimate_of(row)));
+    let mut where_best = BestBuf::Row;
+
+    for filter in [
+        PngFilter::Sub,
+        PngFilter::Up,
+        PngFilter::Average,
+        PngFilter::Paeth,
+    ] {
+        // Filter directly into whichever scratch buffer does not hold the current winner.
+        let estimate = if where_best == BestBuf::Line {
+            filter_row(candidate, row, up, n, filter);
+            estimate_of(candidate)
+        } else {
+            filter_row(line, row, up, n, filter);
+            estimate_of(line)
+        };
+        if best.is_none_or(|(_, best_est)| estimate < best_est) {
+            best = Some((filter, estimate));
+            where_best = if where_best == BestBuf::Line {
+                BestBuf::Candidate
+            } else {
+                BestBuf::Line
+            };
+        }
+    }
+
+    match where_best {
+        BestBuf::Row => line.copy_from_slice(row),
+        BestBuf::Candidate => line.copy_from_slice(candidate),
+        BestBuf::Line => {}
+    }
+    best.map_or(PngFilter::None, |(filter, _)| filter)
+}
+
+/// Filters all rows of `image` into `(row_len + 1) * height` bytes ready for zlib compression.
+fn filter_image(image: &Image, options: WriteOptions) -> Vec<u8> {
+    let n = image.channels.count();
+    let row_len = image.width as usize * n;
+    let total = png_filtered_len(image.width, image.height, image.channels)
+        .expect("PNG filtered buffer size exceeds usize::MAX");
+
+    let mut filtered = vec![0u8; total];
+    let mut candidate = if options.png_filter.is_none() {
+        vec![0u8; row_len]
+    } else {
+        Vec::new()
+    };
+
+    for (y, out) in filtered.chunks_exact_mut(row_len + 1).enumerate() {
+        let row = image.file_row(y, options.flip_vertically);
+        let up = (y > 0).then(|| image.file_row(y - 1, options.flip_vertically));
+        // (A row is its filter's byte, then the filtered bytes.)
+        let (filter_byte, line) = out.split_at_mut(1);
+        let filter = if let Some(filter) = options.png_filter {
+            filter_row(line, row, up, n, filter);
+            filter
+        } else {
+            select_best_filter(line, &mut candidate, row, up, n, filter_estimate)
+        };
+        filter_byte[0] = filter as u8;
+    }
+    filtered
+}
+
+/// The bytes of a `.png` file of `image`, 8 bits a channel (`stbi_write_png_to_mem`).
+///
+/// Each row is filtered with [`WriteOptions::png_filter`], or, by default, with whichever of
+/// the five filters leaves the smallest bytes, and the rows are compressed with
+/// [`zlib_compress`] at [`WriteOptions::png_compression_level`].
+///
+/// # Panics
+///
+/// Panics if the filtered scanline buffer exceeds `usize::MAX` (possible only on 32-bit
+/// targets for multi-gigabyte images).
+#[must_use]
+pub fn write_png(image: &Image, options: &WriteOptions) -> Vec<u8> {
+    write_png_with_zlib(image, options, zlib_compress)
+}
+
+/// Clears `out` and writes a `.png` file of `image` into it, reusing `out`'s allocation.
+///
+/// # Panics
+///
+/// Panics if the filtered scanline buffer exceeds `usize::MAX` (possible only on 32-bit
+/// targets for multi-gigabyte images).
+pub fn write_png_into(image: &Image, options: &WriteOptions, out: &mut Vec<u8>) {
+    write_png_with_zlib_into(image, options, zlib_compress, out);
+}
+
+/// Writes a `.png` file of `image` using `compress` to compress the filtered scanlines to a
+/// zlib stream (`STBIW_ZLIB_COMPRESS`).
+///
+/// `compress` receives the filtered rows (`(width * channels + 1) * height` bytes) and
+/// [`WriteOptions::png_compression_level`], and must return a valid RFC 1950 zlib stream for
+/// the `IDAT` chunk.
+///
+/// # Panics
+///
+/// Panics if the filtered scanline buffer exceeds `usize::MAX` or if `compress` returns more
+/// than `u32::MAX` bytes.
+#[must_use]
+pub fn write_png_with_zlib<F>(image: &Image, options: &WriteOptions, compress: F) -> Vec<u8>
+where
+    F: FnOnce(&[u8], u32) -> Vec<u8>,
+{
+    let mut out = Vec::new();
+    write_png_with_zlib_into(image, options, compress, &mut out);
     out
+}
+
+/// Clears `out` and writes a `.png` file of `image` into it using `compress` for the `IDAT`
+/// zlib stream, reusing `out`'s allocation.
+///
+/// # Panics
+///
+/// Panics if the filtered scanline buffer exceeds `usize::MAX` or if `compress` returns more
+/// than `u32::MAX` bytes.
+pub fn write_png_with_zlib_into<F>(
+    image: &Image,
+    options: &WriteOptions,
+    compress: F,
+    out: &mut Vec<u8>,
+) where
+    F: FnOnce(&[u8], u32) -> Vec<u8>,
+{
+    let filtered = filter_image(image, *options);
+    let zlib = compress(&filtered, options.png_compression_level);
+    drop(filtered);
+    assert!(
+        u32::try_from(zlib.len()).is_ok(),
+        "PNG IDAT chunk exceeds u32::MAX bytes"
+    );
+
+    out.clear();
+    out.reserve(57usize.saturating_add(zlib.len()));
+    out.extend_from_slice(&PNG_SIGNATURE);
+    let header = ihdr_bytes(image);
+    write_chunk(out, *b"IHDR", &header);
+    write_chunk(out, *b"IDAT", &zlib);
+    write_chunk(out, *b"IEND", &[]);
+}
+
+/// Writes a `.png` file of `image` compressed with `miniz_nrp` instead of [`zlib_compress`].
+///
+/// [`WriteOptions::png_compression_level`] maps to `miniz_nrp::Level` (`0..=10`; values above
+/// `10` clamp to `10`). This produces smaller PNG files than [`write_png`] while remaining a
+/// standard PNG readable by any decoder.
+///
+/// # Panics
+///
+/// Panics if the filtered scanline buffer exceeds `usize::MAX`.
+#[cfg(feature = "miniz")]
+#[must_use]
+pub fn write_png_miniz(image: &Image, options: &WriteOptions) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_png_miniz_into(image, options, &mut out);
+    out
+}
+
+/// Clears `out` and writes a `.png` file of `image` compressed with `miniz_nrp` into it.
+///
+/// # Panics
+///
+/// Panics if the filtered scanline buffer exceeds `usize::MAX`.
+#[cfg(feature = "miniz")]
+pub fn write_png_miniz_into(image: &Image, options: &WriteOptions, out: &mut Vec<u8>) {
+    write_png_with_zlib_into(image, options, compress_miniz, out);
+}
+
+#[cfg(feature = "miniz")]
+fn compress_miniz(filtered: &[u8], level: u32) -> Vec<u8> {
+    let mz_level = miniz_nrp::Level::new(level.min(10) as u8).unwrap_or(miniz_nrp::Level::UBER);
+    miniz_nrp::compress(filtered, mz_level)
+}
+
+/// Writes a `.png` file of `image` compressed with `libdeflate_nrp` instead of
+/// [`zlib_compress`].
+///
+/// [`WriteOptions::png_compression_level`] maps to `libdeflate_nrp::Level` (`0..=9`; values
+/// above `9` clamp to `9`). This produces smaller, faster-compressed PNG files than
+/// [`write_png`] while remaining a standard PNG readable by any decoder.
+///
+/// # Panics
+///
+/// Panics if the filtered scanline buffer exceeds `usize::MAX`.
+#[cfg(feature = "libdeflate")]
+#[must_use]
+pub fn write_png_libdeflate(image: &Image, options: &WriteOptions) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_png_libdeflate_into(image, options, &mut out);
+    out
+}
+
+/// Clears `out` and writes a `.png` file of `image` compressed with `libdeflate_nrp` into it.
+///
+/// # Panics
+///
+/// Panics if the filtered scanline buffer exceeds `usize::MAX`.
+#[cfg(feature = "libdeflate")]
+pub fn write_png_libdeflate_into(image: &Image, options: &WriteOptions, out: &mut Vec<u8>) {
+    write_png_with_zlib_into(image, options, compress_libdeflate, out);
+}
+
+#[cfg(feature = "libdeflate")]
+fn compress_libdeflate(filtered: &[u8], level: u32) -> Vec<u8> {
+    let ld_level =
+        libdeflate_nrp::Level::new(level.min(9) as u8).unwrap_or(libdeflate_nrp::Level::BEST);
+    libdeflate_nrp::zlib_compress(filtered, ld_level)
+}
+
+/// Streams a `.png` file of `image` to `writer` (`stbi_write_png_to_func`).
+///
+/// # Errors
+///
+/// Returns any I/O error reported by `writer`, or [`std::io::ErrorKind::InvalidInput`] if the
+/// filtered buffer or `IDAT` chunk exceeds format limits.
+#[cfg(feature = "std")]
+pub fn write_png_to(
+    image: &Image,
+    options: &WriteOptions,
+    writer: impl std::io::Write,
+) -> std::io::Result<()> {
+    write_png_with_zlib_to(image, options, zlib_compress, writer)
+}
+
+/// Streams a `.png` file of `image` to `writer`, compressing the filtered scanlines with
+/// `compress`.
+///
+/// # Errors
+///
+/// Returns any I/O error reported by `writer`, or [`std::io::ErrorKind::InvalidInput`] if the
+/// filtered buffer exceeds `usize::MAX` or `compress` returns more than `u32::MAX` bytes.
+#[cfg(feature = "std")]
+pub fn write_png_with_zlib_to<F, W>(
+    image: &Image,
+    options: &WriteOptions,
+    compress: F,
+    mut writer: W,
+) -> std::io::Result<()>
+where
+    F: FnOnce(&[u8], u32) -> Vec<u8>,
+    W: std::io::Write,
+{
+    if png_filtered_len(image.width, image.height, image.channels).is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "PNG filtered buffer size overflow",
+        ));
+    }
+    let filtered = filter_image(image, *options);
+    let zlib = compress(&filtered, options.png_compression_level);
+    drop(filtered);
+    if u32::try_from(zlib.len()).is_err() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "PNG IDAT chunk exceeds u32::MAX bytes",
+        ));
+    }
+
+    writer.write_all(&PNG_SIGNATURE)?;
+    let header = ihdr_bytes(image);
+    write_chunk_to(&mut writer, *b"IHDR", &header)?;
+    write_chunk_to(&mut writer, *b"IDAT", &zlib)?;
+    write_chunk_to(&mut writer, *b"IEND", &[])
+}
+
+/// Streams a `.png` file of `image` compressed with `miniz_nrp` to `writer`.
+///
+/// # Errors
+///
+/// Returns any I/O error reported by `writer`, or [`std::io::ErrorKind::InvalidInput`] if the
+/// filtered buffer exceeds `usize::MAX`.
+#[cfg(all(feature = "std", feature = "miniz"))]
+pub fn write_png_miniz_to(
+    image: &Image,
+    options: &WriteOptions,
+    writer: impl std::io::Write,
+) -> std::io::Result<()> {
+    write_png_with_zlib_to(image, options, compress_miniz, writer)
+}
+
+/// Streams a `.png` file of `image` compressed with `libdeflate_nrp` to `writer`.
+///
+/// # Errors
+///
+/// Returns any I/O error reported by `writer`, or [`std::io::ErrorKind::InvalidInput`] if the
+/// filtered buffer exceeds `usize::MAX`.
+#[cfg(all(feature = "std", feature = "libdeflate"))]
+pub fn write_png_libdeflate_to(
+    image: &Image,
+    options: &WriteOptions,
+    writer: impl std::io::Write,
+) -> std::io::Result<()> {
+    write_png_with_zlib_to(image, options, compress_libdeflate, writer)
 }
 
 /// A chunk: its length, its name and its bytes, and the checksum of the last two.
@@ -79,11 +365,44 @@ fn write_chunk(out: &mut Vec<u8>, name: [u8; 4], bytes: &[u8]) {
     out.extend_from_slice(&crc.to_be_bytes());
 }
 
+#[cfg(feature = "std")]
+fn write_chunk_to(
+    writer: &mut impl std::io::Write,
+    name: [u8; 4],
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    writer.write_all(&(bytes.len() as u32).to_be_bytes())?;
+    writer.write_all(&name)?;
+    writer.write_all(bytes)?;
+    let crc = crc32_update(crc32(&name), bytes);
+    writer.write_all(&crc.to_be_bytes())
+}
+
+/// Continues the CRC-32 checksum `crc` over `bytes` using slice-by-8 lookup tables.
+fn crc32_update(crc: u32, bytes: &[u8]) -> u32 {
+    let mut c = !crc;
+    let (chunks, rest) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let lo = c ^ u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let hi = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        c = CRC_TABLES[7][(lo & 0xFF) as usize]
+            ^ CRC_TABLES[6][((lo >> 8) & 0xFF) as usize]
+            ^ CRC_TABLES[5][((lo >> 16) & 0xFF) as usize]
+            ^ CRC_TABLES[4][(lo >> 24) as usize]
+            ^ CRC_TABLES[3][(hi & 0xFF) as usize]
+            ^ CRC_TABLES[2][((hi >> 8) & 0xFF) as usize]
+            ^ CRC_TABLES[1][((hi >> 16) & 0xFF) as usize]
+            ^ CRC_TABLES[0][(hi >> 24) as usize];
+    }
+    for &byte in rest {
+        c = (c >> 8) ^ CRC_TABLES[0][usize::from(byte ^ c as u8)];
+    }
+    !c
+}
+
 /// The CRC-32 of `bytes`, as a PNG's chunks have it (`stbiw__crc32`).
 fn crc32(bytes: &[u8]) -> u32 {
-    !bytes.iter().fold(!0u32, |crc, &byte| {
-        (crc >> 8) ^ CRC_TABLE[usize::from(byte ^ crc as u8)]
-    })
+    crc32_update(0, bytes)
 }
 
 /// Filters `row`, of pixels of `n` bytes, into `out` (`stbiw__encode_png_line`). `up` is the
@@ -174,7 +493,8 @@ mod tests {
             let channels = Channels::from_count(count).unwrap();
             let comp = usize::from(count);
             let pixels = image(13, 7, comp);
-            let file = write_png(&Image::new(&pixels, 13, 7, channels).unwrap(), &options);
+            let img = Image::new(&pixels, 13, 7, channels).unwrap();
+            let file = write_png(&img, &options);
             assert_eq!(&file[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
             assert_eq!(&file[8..16], &[0, 0, 0, 13, b'I', b'H', b'D', b'R']);
             assert_eq!(
@@ -192,7 +512,7 @@ mod tests {
             assert_eq!(rows.len(), 7 * (13 * comp + 1));
             // Unfiltered, they are the pixels.
             let plain = write_png(
-                &Image::new(&pixels, 13, 7, channels).unwrap(),
+                &img,
                 &WriteOptions {
                     png_filter: Some(PngFilter::None),
                     ..options
@@ -205,6 +525,19 @@ mod tests {
                     (line[0], &line[1..]),
                     (0, &pixels[row * 13 * comp..(row + 1) * 13 * comp])
                 );
+            }
+
+            let mut reused = Vec::with_capacity(file.len() + 64);
+            let ptr = reused.as_ptr();
+            write_png_into(&img, &options, &mut reused);
+            assert_eq!(reused.as_ptr(), ptr);
+            assert_eq!(reused, file);
+
+            #[cfg(feature = "std")]
+            {
+                let mut streamed = Vec::new();
+                write_png_to(&img, &options, &mut streamed).unwrap();
+                assert_eq!(streamed, file);
             }
         }
         // A stride, and upside down.
@@ -233,6 +566,75 @@ mod tests {
             ),
             write_png(&plain, &options)
         );
+    }
+
+    #[test]
+    fn adaptive_filter_keeps_first_row_even_when_all_estimates_are_i32_max() {
+        let row = [12u8, 34, 56, 78, 90, 210];
+        let mut line = [0u8; 6];
+        let mut candidate = [0u8; 6];
+        let chosen = select_best_filter(&mut line, &mut candidate, &row, None, 3, |_| i32::MAX);
+        assert_eq!(chosen, PngFilter::None);
+        assert_eq!(line, row);
+    }
+
+    #[test]
+    fn custom_zlib_and_feature_compressors_produce_valid_pngs() {
+        let pixels = image(32, 24, 4);
+        let img = Image::new(&pixels, 32, 24, Channels::Rgba).unwrap();
+        let options = WriteOptions::default();
+        let expected_filtered = filter_image(&img, options);
+
+        let custom = write_png_with_zlib(&img, &options, |data, level| {
+            let lv = miniz::Level::new(level.min(10) as u8).unwrap();
+            miniz::compress(data, lv)
+        });
+        let idat_len = u32::from_be_bytes(custom[33..37].try_into().unwrap()) as usize;
+        assert_eq!(
+            miniz::decompress(&custom[41..41 + idat_len], expected_filtered.len()).unwrap(),
+            expected_filtered
+        );
+
+        #[cfg(feature = "miniz")]
+        {
+            let mz_png = write_png_miniz(&img, &options);
+            assert_eq!(mz_png, custom);
+            #[cfg(feature = "std")]
+            {
+                let mut streamed = Vec::new();
+                write_png_miniz_to(&img, &options, &mut streamed).unwrap();
+                assert_eq!(streamed, mz_png);
+            }
+        }
+
+        #[cfg(feature = "libdeflate")]
+        {
+            let ld_png = write_png_libdeflate(&img, &options);
+            let len = u32::from_be_bytes(ld_png[33..37].try_into().unwrap()) as usize;
+            assert_eq!(
+                miniz::decompress(&ld_png[41..41 + len], expected_filtered.len()).unwrap(),
+                expected_filtered
+            );
+            assert!(ld_png.len() < write_png(&img, &options).len());
+            #[cfg(feature = "std")]
+            {
+                let mut streamed = Vec::new();
+                write_png_libdeflate_to(&img, &options, &mut streamed).unwrap();
+                assert_eq!(streamed, ld_png);
+            }
+        }
+    }
+
+    #[test]
+    fn crc32_slice_by_8_matches_known_vectors_and_splits() {
+        assert_eq!(crc32(b""), 0);
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32(b"IEND"), 0xAE42_6082);
+        let payload: Vec<u8> = (0..257u32).map(|i| (i * 37) as u8).collect();
+        for split in [0, 1, 4, 7, 8, 9, 63, 64, 256] {
+            let (a, b) = payload.split_at(split);
+            assert_eq!(crc32_update(crc32(a), b), crc32(&payload));
+        }
     }
 
     #[test]

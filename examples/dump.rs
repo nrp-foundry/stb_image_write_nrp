@@ -23,7 +23,6 @@ fn main() {
         eprintln!("usage: dump <what> <seed> <count>   (see the top of dump.rs)");
         std::process::exit(2);
     };
-    let _ = seed;
     if what.as_str() == "stb_image_write" {
         print!("{}", made_up::stb_image_write(seed, count));
     } else {

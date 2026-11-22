@@ -1,19 +1,32 @@
 [package]
 name = "stb_image_write_nrp"
-description = "PNG, BMP and JPEG writers in pure, safe Rust: a native port of stb_image_write.h, bit-identical to it."
+description = "PNG, BMP, TGA, HDR and JPEG writers in pure, safe Rust: a native port of stb_image_write.h, bit-identical to it."
 version = "0.2.1"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT OR Unlicense"
 repository = "https://github.com/OctoKeights/stb_image_write_nrp"
 readme = "README.md"
-keywords = ["png", "jpeg", "bmp", "image", "stb"]
-categories = ["multimedia::images", "encoding"]
+keywords = ["png", "jpeg", "bmp", "tga", "stb"]
+categories = ["multimedia::images", "encoding", "no-std"]
+exclude = [".github/", "compare/", "clippy.toml", "rust-toolchain.toml"]
+
+[features]
+default = ["std"]
+std = []
+miniz = ["dep:miniz_nrp"]
+libdeflate = ["dep:libdeflate_nrp"]
 
 [dependencies]
+libdeflate_nrp = { version = "0.3.0", optional = true, default-features = false }
+miniz_nrp = { version = "0.3.0", optional = true, default-features = false }
 
 [dev-dependencies]
-miniz_nrp = { version = "0.2.0", git = "https://github.com/OctoKeights/miniz_nrp" }
+libdeflate_nrp = "0.3.0"
+miniz_nrp = "0.3.0"
+
+[profile.test]
+opt-level = 2
 
 [lints.rust]
 # No unsafe code in the library, its tests, examples or benchmarks.
