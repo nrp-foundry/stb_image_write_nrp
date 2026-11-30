@@ -49,8 +49,10 @@ assert_eq!(
 ```
 
 `Image::row` and `Image::rows` return individual rows without inter-row stride padding, and
-`Image` implements `Eq` over the visible row pixels regardless of stride. For Radiance `.hdr`
-files, `HdrImage` provides the same validated borrow over `&[f32]`.
+`Image` implements `Eq` over the visible row pixels regardless of stride. For 16-bit PNGs,
+`Image16` provides the same validated borrow over `&[u16]` (with `Image16::with_stride` taking
+`stride_in_samples: usize`, reported by `Image16::stride_samples`); for Radiance `.hdr` files,
+`HdrImage` borrows `&[f32]`.
 
 ## Options
 
@@ -91,6 +93,27 @@ smaller. Note that for an empty `&[]` slice, `stbi_zlib_compress` emits no DEFLA
 To substitute another zlib compressor (the role of `STBIW_ZLIB_COMPRESS`), pass a closure to
 `write_png_with_zlib`, or enable the optional `miniz` or `libdeflate` Cargo features for
 `write_png_miniz` and `write_png_libdeflate`.
+
+### 16-bit PNG
+
+`write_png_16` writes 16-bit PNGs (`IHDR` bit depth `16`) from an `Image16`. Each `u16` sample
+is serialized in big-endian (`u16::to_be_bytes()`) network byte order, and the PNG row filters
+(`None`, `Sub`, `Up`, `Average`, `Paeth`, plus adaptive per-row selection) step predictors by
+`channels.count() * 2` bytes per pixel:
+
+```rust
+use stb_image_write_nrp::{Channels, Image16, WriteOptions, write_png_16};
+
+let samples: Vec<u16> = (0..16 * 16 * 2).map(|i| (i * 127) as u16).collect();
+let image = Image16::new(&samples, 16, 16, Channels::GreyAlpha).unwrap();
+let png = write_png_16(&image, &WriteOptions::default());
+assert_eq!(&png[1..4], b"PNG");
+assert_eq!(png[24], 16);
+```
+
+All buffer-reusing, streaming, and compressor variants are available for 16-bit PNGs as well:
+`write_png_16_into`, `write_png_16_to`, `write_png_16_with_zlib`, and (under the optional
+`miniz` and `libdeflate` features) `write_png_16_miniz` and `write_png_16_libdeflate`.
 
 ## BMP
 

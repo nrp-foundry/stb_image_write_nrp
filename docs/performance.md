@@ -42,3 +42,12 @@ machine:
 PNG gains most from comparing candidate matches eight bytes at a time and from keeping the
 best filtered row rather than filtering it a sixth time; BMP from converting whole rows at a
 time; JPEG from a branch-free rounding of its coefficients.
+
+## 16-bit PNG (`write_png_16`)
+
+`write_png_16` avoids allocating an intermediate big-endian copy of the entire image: it
+converts one row of `u16` samples at a time into a reusable big-endian row buffer, filters
+against the previous row's buffer (stepping predictors by `channels.count() * 2` bytes), and
+swaps the two row buffers before advancing. For smaller output or faster DEFLATE encoding on
+large 16-bit images, enable the `libdeflate` or `miniz` Cargo feature and call
+`write_png_16_libdeflate` or `write_png_16_miniz`.

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.0
+
+- **16-bit PNG.** Added `Image16` and `write_png_16`, a standards-compliant 16-bit big-endian
+  PNG writer, with the `write_png16` example. Image constructors now check sizes against
+  32-bit and 64-bit overflow. Every 8-bit and HDR writer's output is unchanged.
+
+- **`#![no_std]` targets checked in CI, and fuzzing.** CI now builds with default features
+  off for `thumbv7em-none-eabihf` and `wasm32-unknown-unknown`. Added `cargo fuzz` targets
+  (`fuzz/`) and a `fuzz_smoke` test, and docs.rs now builds with every feature.
+
+- The repository moved to <https://github.com/nrp-foundry/stb_image_write_nrp>.
+
 ## 0.3.0
 
 - **TGA and Radiance `.hdr` writers, streaming I/O and faster PNG backends.** Ported
@@ -65,5 +77,5 @@
 ## 0.1.0
 
 - First release: stb_image_write.h's PNG, BMP and JPEG writers, moved out of
-  [rustbcx](https://github.com/OctoKeights/rustbcx), where it was
+  [rustbcx](https://github.com/nrp-foundry/rustbcx), where it was
   `rustbcx::stb_image_write`.

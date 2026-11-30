@@ -191,6 +191,7 @@ pub fn try_write_tga_with_options(
 ///
 /// Returns any I/O error reported by `writer`.
 #[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 pub fn write_tga_to(
     image: &Image,
     options: &WriteOptions,
@@ -205,6 +206,7 @@ pub fn write_tga_to(
 ///
 /// Returns any I/O error reported by `writer`.
 #[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 pub fn write_tga_with_options_to(
     image: &Image,
     options: &TgaOptions,

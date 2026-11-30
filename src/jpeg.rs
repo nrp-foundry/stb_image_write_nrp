@@ -170,6 +170,7 @@ pub fn try_write_jpg_into(
 ///
 /// Returns any I/O error reported by `writer`.
 #[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 pub fn write_jpg_to(
     image: &Image,
     quality: u8,
@@ -189,6 +190,7 @@ pub fn write_jpg_to(
 /// Returns [`std::io::ErrorKind::InvalidInput`] wrapping [`ImageError::TooLarge`] if
 /// `image.width()` or `image.height()` exceeds `65,535`, or any I/O error reported by `writer`.
 #[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 pub fn try_write_jpg_to(
     image: &Image,
     quality: u8,
