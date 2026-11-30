@@ -396,6 +396,7 @@ pub fn write_hdr_into(image: &HdrImage, options: &WriteOptions, out: &mut Vec<u8
 ///
 /// Returns any I/O error reported by `writer`.
 #[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 pub fn write_hdr_to(
     image: &HdrImage,
     options: &WriteOptions,

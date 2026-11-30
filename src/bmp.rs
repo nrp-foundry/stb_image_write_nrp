@@ -185,6 +185,7 @@ pub fn write_bmp_into(image: &Image, options: &WriteOptions, out: &mut Vec<u8>) 
 /// Returns any I/O error reported by `writer`, or [`std::io::ErrorKind::InvalidInput`] if a row
 /// exceeds `usize::MAX`.
 #[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 pub fn write_bmp_to(
     image: &Image,
     options: &WriteOptions,

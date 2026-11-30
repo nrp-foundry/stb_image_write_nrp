@@ -1,15 +1,23 @@
 [package]
 name = "stb_image_write_nrp"
 description = "PNG, BMP, TGA, HDR and JPEG writers in pure, safe Rust: a native port of stb_image_write.h, bit-identical to it."
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT OR Unlicense"
-repository = "https://github.com/OctoKeights/stb_image_write_nrp"
+repository = "https://github.com/nrp-foundry/stb_image_write_nrp"
 readme = "README.md"
 keywords = ["png", "jpeg", "bmp", "tga", "stb"]
 categories = ["multimedia::images", "encoding", "no-std"]
-exclude = [".github/", "compare/", "clippy.toml", "rust-toolchain.toml"]
+exclude = [".github/", "compare/", "clippy.toml", "fuzz/", "rust-toolchain.toml"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[[example]]
+name = "write_png16"
+required-features = ["std"]
 
 [features]
 default = ["std"]
@@ -18,12 +26,12 @@ miniz = ["dep:miniz_nrp"]
 libdeflate = ["dep:libdeflate_nrp"]
 
 [dependencies]
-libdeflate_nrp = { version = "0.3.0", optional = true, default-features = false }
-miniz_nrp = { version = "0.3.0", optional = true, default-features = false }
+libdeflate_nrp = { version = "0.4.0", optional = true, default-features = false }
+miniz_nrp = { version = "0.4.0", optional = true, default-features = false }
 
 [dev-dependencies]
-libdeflate_nrp = "0.3.0"
-miniz_nrp = "0.3.0"
+libdeflate_nrp = "0.4.0"
+miniz_nrp = "0.4.0"
 
 [profile.test]
 opt-level = 2
@@ -32,6 +40,7 @@ opt-level = 2
 # No unsafe code in the library, its tests, examples or benchmarks.
 unsafe_code = "forbid"
 missing_docs = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(docsrs)'] }
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }

@@ -1,15 +1,18 @@
 //! PNG, BMP, TGA, HDR and JPEG writers in pure, safe Rust: a native port of all five writers
-//! of Sean Barrett's [`stb_image_write.h`](https://github.com/nothings/stb) v1.18. Each writes
-//! the same file as the original, byte for byte, with the same settings.
+//! of Sean Barrett's [`stb_image_write.h`](https://github.com/nothings/stb) v1.18, plus a
+//! 16-bit big-endian PNG writer. Every 8-bit and HDR writer produces the same file as the
+//! original, byte for byte, with the same settings.
 //!
 //! An [`Image`] describes 8-bit pixels to write (one to four [`Channels`], rows from the top,
-//! optionally further apart than they are wide), and an [`HdrImage`] describes floating-point
-//! pixels for Radiance `.hdr` files. Both are checked once when made:
+//! optionally further apart than they are wide), an [`Image16`] describes 16-bit pixels for
+//! 16-bit PNG files, and an [`HdrImage`] describes floating-point pixels for Radiance `.hdr`
+//! files. Each is checked once when made:
 //!
-//! - [`write_png`] (plus [`write_png_with_zlib`], and `write_png_miniz` /
-//!   `write_png_libdeflate` under the optional `miniz` and `libdeflate` Cargo features): PNG,
-//!   with a filter chosen for each row and the original's own small zlib compressor
-//!   ([`zlib_compress`], or [`zlib_compress_valid`] for standalone buffers that may be empty).
+//! - [`write_png`] and [`write_png_16`] (plus [`write_png_with_zlib`] /
+//!   [`write_png_16_with_zlib`], and `write_png*_miniz` / `write_png*_libdeflate` under the
+//!   optional `miniz` and `libdeflate` Cargo features): 8-bit and 16-bit PNG, with a filter
+//!   chosen for each row and the original's own small zlib compressor ([`zlib_compress`], or
+//!   [`zlib_compress_valid`] for standalone buffers that may be empty).
 //!
 //! - [`write_bmp`]: BMP, 24 bits a pixel, or 32 with alpha when there are four channels.
 //!
@@ -33,6 +36,7 @@
 //! assert_eq!(&png[1..4], b"PNG");
 //! ```
 
+#![cfg_attr(docsrs, feature(doc_cfg))]
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -50,34 +54,49 @@ mod tga;
 mod zlib;
 
 #[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 pub use bmp::write_bmp_to;
 pub use bmp::{write_bmp, write_bmp_into};
 
 #[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 pub use hdr::write_hdr_to;
 pub use hdr::{HdrImage, HdrRows, write_hdr, write_hdr_into};
 
 pub use jpeg::{MAX_JPEG_DIMENSION, try_write_jpg, try_write_jpg_into, write_jpg, write_jpg_into};
 #[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 pub use jpeg::{try_write_jpg_to, write_jpg_to};
 
-#[cfg(all(feature = "std", feature = "libdeflate"))]
-pub use png::write_png_libdeflate_to;
-#[cfg(all(feature = "std", feature = "miniz"))]
-pub use png::write_png_miniz_to;
-pub use png::{write_png, write_png_into, write_png_with_zlib, write_png_with_zlib_into};
+pub use png::{
+    write_png, write_png_16, write_png_16_into, write_png_16_with_zlib,
+    write_png_16_with_zlib_into, write_png_into, write_png_with_zlib, write_png_with_zlib_into,
+};
 #[cfg(feature = "libdeflate")]
-pub use png::{write_png_libdeflate, write_png_libdeflate_into};
+#[cfg_attr(docsrs, doc(cfg(feature = "libdeflate")))]
+pub use png::{
+    write_png_16_libdeflate, write_png_16_libdeflate_into, write_png_libdeflate,
+    write_png_libdeflate_into,
+};
+#[cfg(all(feature = "std", feature = "libdeflate"))]
+#[cfg_attr(docsrs, doc(cfg(all(feature = "std", feature = "libdeflate"))))]
+pub use png::{write_png_16_libdeflate_to, write_png_libdeflate_to};
 #[cfg(feature = "miniz")]
-pub use png::{write_png_miniz, write_png_miniz_into};
+#[cfg_attr(docsrs, doc(cfg(feature = "miniz")))]
+pub use png::{write_png_16_miniz, write_png_16_miniz_into, write_png_miniz, write_png_miniz_into};
+#[cfg(all(feature = "std", feature = "miniz"))]
+#[cfg_attr(docsrs, doc(cfg(all(feature = "std", feature = "miniz"))))]
+pub use png::{write_png_16_miniz_to, write_png_miniz_to};
 #[cfg(feature = "std")]
-pub use png::{write_png_to, write_png_with_zlib_to};
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+pub use png::{write_png_16_to, write_png_16_with_zlib_to, write_png_to, write_png_with_zlib_to};
 
 pub use tga::{
     MAX_TGA_DIMENSION, try_write_tga, try_write_tga_with_options, write_tga, write_tga_into,
     write_tga_with_options, write_tga_with_options_into,
 };
 #[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 pub use tga::{write_tga_to, write_tga_with_options_to};
 
 pub use zlib::{zlib_compress, zlib_compress_into, zlib_compress_valid, zlib_compress_valid_into};
@@ -85,7 +104,8 @@ pub use zlib::{zlib_compress, zlib_compress_into, zlib_compress_valid, zlib_comp
 use core::fmt;
 use core::iter::FusedIterator;
 
-/// The channels of each pixel, one byte (or one `f32` in [`HdrImage`]) each.
+/// The channels of each pixel, one byte (or one `u16` in [`Image16`], or one `f32` in
+/// [`HdrImage`]) each.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Channels {
     /// One channel: grey.
@@ -360,8 +380,224 @@ impl DoubleEndedIterator for Rows<'_> {
 impl ExactSizeIterator for Rows<'_> {}
 impl FusedIterator for Rows<'_> {}
 
-/// Why an [`Image`] or [`HdrImage`] could not be made, or why a format-checked writer refused
-/// an oversized image.
+/// The 16-bit pixels of an image to write: `height` rows of `width` pixels, from the top, each
+/// row `stride_samples` `u16` samples after the one before.
+///
+/// Validated once on construction with full 32-bit and 64-bit overflow checks (including 2 bytes
+/// per `u16` sample). When written with [`write_png_16`], each `u16` channel sample is encoded
+/// in big-endian (network) byte order as required by the PNG specification.
+///
+/// Two [`Image16`] values are equal when they have the same dimensions, channels, and row sample
+/// values, regardless of `stride_samples` or trailing buffer elements.
+#[derive(Clone, Copy, Debug)]
+pub struct Image16<'a> {
+    pixels: &'a [u16],
+    width: u32,
+    height: u32,
+    channels: Channels,
+    stride_samples: usize,
+}
+
+impl<'a> Image16<'a> {
+    /// A 16-bit image whose rows follow one another without gaps.
+    ///
+    /// # Errors
+    ///
+    /// As [`Image16::with_stride`] gives them.
+    pub fn new(
+        pixels: &'a [u16],
+        width: u32,
+        height: u32,
+        channels: Channels,
+    ) -> Result<Image16<'a>, ImageError> {
+        if width == 0 || height == 0 {
+            return Err(ImageError::Empty);
+        }
+        if width > MAX_DIMENSION || height > MAX_DIMENSION {
+            return Err(ImageError::TooLarge);
+        }
+        let stride_in_samples = (width as usize)
+            .checked_mul(channels.count())
+            .ok_or(ImageError::TooLarge)?;
+        Image16::with_stride(pixels, width, height, channels, stride_in_samples)
+    }
+
+    /// A 16-bit image whose rows start `stride_in_samples` `u16` values apart, which may be more
+    /// than the samples of a row; whatever lies between rows is not read.
+    ///
+    /// # Errors
+    ///
+    /// [`ImageError::Empty`] if the width or the height is zero, [`ImageError::TooLarge`] if
+    /// either is above [`MAX_DIMENSION`] or a single row's byte size overflows `usize`,
+    /// [`ImageError::StrideTooShort`] if `stride_in_samples` is less than
+    /// `width * channels.count()`, and [`ImageError::NotEnoughPixels`] if `pixels` ends before
+    /// the last row does (or the strided byte span overflows `usize`).
+    pub fn with_stride(
+        pixels: &'a [u16],
+        width: u32,
+        height: u32,
+        channels: Channels,
+        stride_in_samples: usize,
+    ) -> Result<Image16<'a>, ImageError> {
+        if width == 0 || height == 0 {
+            return Err(ImageError::Empty);
+        }
+        if width > MAX_DIMENSION || height > MAX_DIMENSION {
+            return Err(ImageError::TooLarge);
+        }
+        let row = (width as usize)
+            .checked_mul(channels.count())
+            .ok_or(ImageError::TooLarge)?;
+        if row.checked_mul(core::mem::size_of::<u16>()).is_none() {
+            return Err(ImageError::TooLarge);
+        }
+        if stride_in_samples < row {
+            return Err(ImageError::StrideTooShort);
+        }
+        let needed = (height as usize - 1)
+            .checked_mul(stride_in_samples)
+            .and_then(|before| before.checked_add(row))
+            .filter(|&samples| samples.checked_mul(core::mem::size_of::<u16>()).is_some());
+        if needed.is_none_or(|needed| pixels.len() < needed) {
+            return Err(ImageError::NotEnoughPixels);
+        }
+        Ok(Image16 {
+            pixels,
+            width,
+            height,
+            channels,
+            stride_samples: stride_in_samples,
+        })
+    }
+
+    /// The width in pixels.
+    #[must_use]
+    pub const fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// The height in pixels.
+    #[must_use]
+    pub const fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// The channels of each pixel.
+    #[must_use]
+    pub const fn channels(&self) -> Channels {
+        self.channels
+    }
+
+    /// The `u16` samples from the start of one row to the start of the next.
+    #[must_use]
+    pub const fn stride_samples(&self) -> usize {
+        self.stride_samples
+    }
+
+    /// The underlying 16-bit sample slice passed when the image was constructed.
+    ///
+    /// For strided images, rows start [`Image16::stride_samples`] elements apart; use
+    /// [`Image16::row`] or [`Image16::rows`] for each row's samples without inter-row padding.
+    #[must_use]
+    pub const fn pixels(&self) -> &'a [u16] {
+        self.pixels
+    }
+
+    /// The `u16` samples of row `y` (counted from `0` at the top, excluding any stride padding),
+    /// or `None` if `y >= self.height()`.
+    #[must_use]
+    pub fn row(&self, y: u32) -> Option<&'a [u16]> {
+        (y < self.height).then(|| self.row_slice(y as usize))
+    }
+
+    /// An iterator over the rows from top to bottom, excluding any stride padding between rows.
+    pub const fn rows(&self) -> Rows16<'a> {
+        Rows16 {
+            image: *self,
+            front: 0,
+            back: self.height,
+        }
+    }
+
+    /// The samples of row `y`, counted from the top.
+    fn row_slice(&self, y: usize) -> &'a [u16] {
+        let start = y * self.stride_samples;
+        &self.pixels[start..start + self.width as usize * self.channels.count()]
+    }
+
+    /// Row `y` of the file, which is row `y` of the image, or counted from the bottom when
+    /// `flip`.
+    pub(crate) fn file_row(&self, y: usize, flip: bool) -> &'a [u16] {
+        self.row_slice(if flip {
+            self.height as usize - 1 - y
+        } else {
+            y
+        })
+    }
+}
+
+impl PartialEq for Image16<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        if (self.width, self.height, self.channels) != (other.width, other.height, other.channels) {
+            return false;
+        }
+        let row_samples = self.width as usize * self.channels.count();
+        if self.stride_samples == row_samples && other.stride_samples == row_samples {
+            let total = row_samples * self.height as usize;
+            self.pixels[..total] == other.pixels[..total]
+        } else {
+            self.rows().eq(other.rows())
+        }
+    }
+}
+
+impl Eq for Image16<'_> {}
+
+/// An iterator over the rows of an [`Image16`], from top to bottom, without any padding between
+/// rows.
+#[derive(Clone, Debug)]
+#[must_use]
+pub struct Rows16<'a> {
+    image: Image16<'a>,
+    front: u32,
+    back: u32,
+}
+
+impl<'a> Iterator for Rows16<'a> {
+    type Item = &'a [u16];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.front < self.back {
+            let y = self.front;
+            self.front += 1;
+            Some(self.image.row_slice(y as usize))
+        } else {
+            None
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = (self.back - self.front) as usize;
+        (len, Some(len))
+    }
+}
+
+impl DoubleEndedIterator for Rows16<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if self.front < self.back {
+            self.back -= 1;
+            Some(self.image.row_slice(self.back as usize))
+        } else {
+            None
+        }
+    }
+}
+
+impl ExactSizeIterator for Rows16<'_> {}
+impl FusedIterator for Rows16<'_> {}
+
+/// Why an [`Image`], [`Image16`] or [`HdrImage`] could not be made, or why a format-checked
+/// writer refused an oversized image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ImageError {
     /// The width or the height is zero.
@@ -369,7 +605,7 @@ pub enum ImageError {
     /// The width or the height is above [`MAX_DIMENSION`] (or above `65,535` for
     /// [`try_write_jpg`] and [`try_write_tga`]).
     TooLarge,
-    /// The stride is less than the bytes (or `f32` values) of a row.
+    /// The stride is less than the bytes, `u16` samples, or `f32` values of a row.
     StrideTooShort,
     /// The pixels end before the last row does.
     NotEnoughPixels,
@@ -670,6 +906,80 @@ mod tests {
                 flip_vertically: true,
             }
         );
+    }
+
+    #[test]
+    fn image16_validation_overflow_safety_rows_and_equality() {
+        let pixels = [0u16; 45];
+        assert!(Image16::new(&pixels, 5, 3, Channels::Rgb).is_ok());
+        assert_eq!(
+            Image16::new(&pixels, 0, 3, Channels::Rgb).unwrap_err(),
+            ImageError::Empty
+        );
+        assert_eq!(
+            Image16::new(&pixels, 3, 0, Channels::Rgb).unwrap_err(),
+            ImageError::Empty
+        );
+        assert_eq!(
+            Image16::new(&pixels, u32::MAX, 1, Channels::Rgba).unwrap_err(),
+            ImageError::TooLarge
+        );
+        assert_eq!(
+            Image16::new(&pixels, 1, u32::MAX, Channels::Rgba).unwrap_err(),
+            ImageError::TooLarge
+        );
+        assert_eq!(
+            Image16::new(&pixels, MAX_DIMENSION + 1, 1, Channels::Grey).unwrap_err(),
+            ImageError::TooLarge
+        );
+        assert_eq!(
+            Image16::new(&pixels[..44], 5, 3, Channels::Rgb).unwrap_err(),
+            ImageError::NotEnoughPixels
+        );
+        assert_eq!(
+            Image16::with_stride(&pixels, 5, 3, Channels::Rgb, 14).unwrap_err(),
+            ImageError::StrideTooShort
+        );
+        // Sample count fits in 32-bit usize (2.4e9 < 4.29e9), while 2 bytes/sample overflows
+        // 32-bit usize (4.8e9 > 4.29e9); on 64-bit it exceeds pixels.len().
+        assert_eq!(
+            Image16::new(&pixels, 30_000, 20_000, Channels::Rgba).unwrap_err(),
+            ImageError::NotEnoughPixels
+        );
+        // Byte-span overflow when `samples <= usize::MAX` on both 32-bit and 64-bit targets:
+        assert_eq!(
+            Image16::with_stride(&pixels, 4, 2, Channels::Rgba, usize::MAX / 2 + 1).unwrap_err(),
+            ImageError::NotEnoughPixels
+        );
+        assert_eq!(
+            Image16::with_stride(&pixels, 4, 2, Channels::Rgba, usize::MAX).unwrap_err(),
+            ImageError::NotEnoughPixels
+        );
+        assert!(Image16::with_stride(&pixels, 5, 2, Channels::Rgb, 30).is_ok());
+
+        let raw: Vec<u16> = (0..12).map(|i| i * 0x1101 + 3).collect();
+        let mut padded = [0xDEADu16; 20];
+        padded[..6].copy_from_slice(&raw[..6]);
+        padded[10..16].copy_from_slice(&raw[6..12]);
+
+        let a = Image16::new(&raw, 2, 2, Channels::Rgb).unwrap();
+        let b = Image16::with_stride(&padded, 2, 2, Channels::Rgb, 10).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(b.width(), 2);
+        assert_eq!(b.height(), 2);
+        assert_eq!(b.channels(), Channels::Rgb);
+        assert_eq!(b.stride_samples(), 10);
+        assert_eq!(b.pixels().len(), 20);
+        assert_eq!(b.row(0), Some(&raw[..6]));
+        assert_eq!(b.row(1), Some(&raw[6..12]));
+        assert_eq!(b.row(2), None);
+
+        let mut rows = b.rows();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.next(), Some(&raw[..6]));
+        assert_eq!(rows.next_back(), Some(&raw[6..12]));
+        assert_eq!(rows.next(), None);
+        assert_eq!(rows.next_back(), None);
     }
 }
 

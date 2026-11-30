@@ -1,0 +1,28 @@
+[package]
+name = "stb_image_write_nrp-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+stb_image_write_nrp = { path = ".." }
+
+[workspace]
+
+[[bin]]
+name = "fuzz_roundtrip"
+path = "fuzz_targets/fuzz_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_untrusted_container"
+path = "fuzz_targets/fuzz_untrusted_container.rs"
+test = false
+doc = false
+bench = false
